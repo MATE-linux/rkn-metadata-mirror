@@ -3,60 +3,85 @@ import aiohttp
 import sqlite3
 import gzip
 import os
+from urllib.parse import urlparse
 
-ANTIFILTER_URL = "https://antifilter.download/list/domains.lst"
-BLOCKEDIN_DPI_URL = "https://blockedin.org/api/v3/dpi/"
+SNAPSHOT_URL = "https://blockedin.org/api/v3/snapshot/"
 OUTPUT_FILE = "registry.sqlite.gz"
 
 async def main():
-    domains_data = {} # domain -> {"type": "...", "reason": "..."}
-
-    print("📥 Загрузка данных из antifilter.download...")
-    async with aiohttp.ClientSession() as session:
-        # 1. Официальный реестр
-        try:
-            async with session.get(ANTIFILTER_URL, timeout=60) as resp:
+    domains_data = {}
+    
+    print("📥 Загрузка снапшота реестра (blockedin.org/snapshot)...")
+    try:
+        async with aiohttp.ClientSession() as session:
+            # Увеличиваем таймаут, так как снапшот может быть тяжелым
+            async with session.get(SNAPSHOT_URL, timeout=aiohttp.ClientTimeout(total=180)) as resp:
                 if resp.status == 200:
-                    text = await resp.text()
-                    for line in text.splitlines():
-                        d = line.strip().lower()
-                        if d:
-                            domains_data[d] = {
-                                "type": "registry", 
-                                "reason": "Внесён в единый реестр запрещённых сайтов"
-                            }
-        except Exception as e:
-            print(f"⚠️ Ошибка загрузки antifilter: {e}")
+                    data = await resp.json()
+                    if isinstance(data, list):
+                        print(f"✅ Получено записей: {len(data)}. Обрабатываем...")
+                        for item in data:
+                            # Гибкое извлечение домена (может быть ключ 'domain' или 'url')
+                            raw_domain = item.get("domain") or item.get("url")
+                            if not raw_domain:
+                                continue
 
-        # 2. Список DPI (ТСПУ)
-        print("📥 Загрузка данных о блокировках через ТСПУ (blockedin.org)...")
-        try:
-            async with session.get(BLOCKEDIN_DPI_URL, timeout=60) as resp:
-                if resp.status == 200:
-                    dpi_domains = await resp.json()
-                    for d in dpi_domains:
-                        d = str(d).strip().lower()
-                        if d:
-                            if d in domains_data:
-                                domains_data[d]["type"] = "both"
-                                domains_data[d]["reason"] = "Реестр + блокировка через ТСПУ (DPI)"
+                            # Если пришел полный URL, вырезаем из него только домен
+                            if str(raw_domain).startswith("http"):
+                                raw_domain = urlparse(str(raw_domain)).netloc
+
+                            domain = str(raw_domain).strip().lower()
+                            # Убираем возможные порты или пути, если они просочились
+                            domain = domain.split("/")[0].split(":")[0]
+                            
+                            if not domain:
+                                continue
+
+                            # Извлекаем причину и тип (адаптивно под возможные названия ключей в API)
+                            reason = item.get("reason") or item.get("block_reason") or "Не указана"
+                            block_type_raw = str(item.get("block_type") or item.get("type") or "registry").lower()
+
+                            # Нормализуем тип блокировки для нашего UI
+                            if "dpi" in block_type_raw or "тспу" in str(reason).lower():
+                                final_type = "dpi"
                             else:
-                                domains_data[d] = {
-                                    "type": "dpi", 
-                                    "reason": "Заблокирован через ТСПУ (DPI) без внесения в реестр"
+                                final_type = "registry"
+
+                            # Если домен уже встречался (дубликаты в реестре), объединяем причины
+                            if domain in domains_data:
+                                if final_type == "dpi" and domains_data[domain]["type"] == "registry":
+                                    domains_data[domain]["type"] = "both"
+                                
+                                existing_reason = domains_data[domain]["reason"]
+                                if reason != "Не указана" and reason not in existing_reason:
+                                    domains_data[domain]["reason"] = f"{existing_reason}; {reason}"
+                            else:
+                                domains_data[domain] = {
+                                    "type": final_type,
+                                    "reason": reason
                                 }
-        except Exception as e:
-            print(f"⚠️ Ошибка загрузки blockedin DPI: {e}")
+                    else:
+                        print(f"⚠️ API вернул не список, а тип: {type(data)}")
+                else:
+                    print(f"⚠️ Ошибка HTTP {resp.status} при загрузке снапшота")
+    except Exception as e:
+        print(f"⚠️ Исключение при загрузке снапшота: {e}")
+
+    if not domains_data:
+        print("❌ КРИТИЧЕСКАЯ ОШИБКА: Не удалось получить данные из снапшота. Прерывание.")
+        return
 
     # 3. Сохранение в SQLite
     db_path = "registry.sqlite"
     if os.path.exists(db_path):
         os.remove(db_path)
     
-    print(f"💾 Сохранение {len(domains_data)} записей в SQLite...")
+    print(f"💾 Сохранение {len(domains_data)} уникальных записей в SQLite...")
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
+    # Добавляем индекс для ускорения поиска
     cursor.execute("CREATE TABLE domains (domain TEXT PRIMARY KEY, block_type TEXT, reason TEXT)")
+    cursor.execute("CREATE INDEX idx_domain ON domains(domain)")
     
     data_to_insert = [(d, info["type"], info["reason"]) for d, info in domains_data.items()]
     cursor.executemany("INSERT INTO domains VALUES (?, ?, ?)", data_to_insert)
@@ -69,9 +94,9 @@ async def main():
         with gzip.open(OUTPUT_FILE, 'wb') as f_out:
             f_out.writelines(f_in)
     
-    # Очистка несжатого файла
     os.remove(db_path)
-    print(f"✅ Успешно создано: {OUTPUT_FILE} ({os.path.getsize(OUTPUT_FILE) / 1024 / 1024:.2f} MB)")
+    size_mb = os.path.getsize(OUTPUT_FILE) / 1024 / 1024
+    print(f"✅ Успешно создано: {OUTPUT_FILE} ({size_mb:.2f} MB)")
 
 if __name__ == "__main__":
     asyncio.run(main())
