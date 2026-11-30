@@ -3,7 +3,6 @@ import aiohttp
 import sqlite3
 import gzip
 import os
-from urllib.parse import urlparse
 
 SNAPSHOT_URL = "https://blockedin.org/api/v3/snapshot/"
 OUTPUT_FILE = "registry.sqlite.gz"
@@ -14,54 +13,61 @@ async def main():
     print("📥 Загрузка снапшота реестра (blockedin.org/snapshot)...")
     try:
         async with aiohttp.ClientSession() as session:
-            # Увеличиваем таймаут, так как снапшот может быть тяжелым
             async with session.get(SNAPSHOT_URL, timeout=aiohttp.ClientTimeout(total=180)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    if isinstance(data, list):
-                        print(f"✅ Получено записей: {len(data)}. Обрабатываем...")
-                        for item in data:
-                            # Гибкое извлечение домена (может быть ключ 'domain' или 'url')
-                            raw_domain = item.get("domain") or item.get("url")
-                            if not raw_domain:
+                    
+                    # ИСПРАВЛЕНИЕ: data - это словарь, где ключи - даты, а значения - списки записей
+                    if isinstance(data, dict):
+                        print(f"✅ Получен словарь с датами. Обрабатываем записи...")
+                        total_records = 0
+                        
+                        for date_key, records_list in data.items():
+                            if not isinstance(records_list, list):
                                 continue
-
-                            # Если пришел полный URL, вырезаем из него только домен
-                            if str(raw_domain).startswith("http"):
-                                raw_domain = urlparse(str(raw_domain)).netloc
-
-                            domain = str(raw_domain).strip().lower()
-                            # Убираем возможные порты или пути, если они просочились
-                            domain = domain.split("/")[0].split(":")[0]
-                            
-                            if not domain:
-                                continue
-
-                            # Извлекаем причину и тип (адаптивно под возможные названия ключей в API)
-                            reason = item.get("reason") or item.get("block_reason") or "Не указана"
-                            block_type_raw = str(item.get("block_type") or item.get("type") or "registry").lower()
-
-                            # Нормализуем тип блокировки для нашего UI
-                            if "dpi" in block_type_raw or "тспу" in str(reason).lower():
-                                final_type = "dpi"
-                            else:
-                                final_type = "registry"
-
-                            # Если домен уже встречался (дубликаты в реестре), объединяем причины
-                            if domain in domains_data:
-                                if final_type == "dpi" and domains_data[domain]["type"] == "registry":
-                                    domains_data[domain]["type"] = "both"
                                 
-                                existing_reason = domains_data[domain]["reason"]
-                                if reason != "Не указана" and reason not in existing_reason:
-                                    domains_data[domain]["reason"] = f"{existing_reason}; {reason}"
-                            else:
-                                domains_data[domain] = {
-                                    "type": final_type,
-                                    "reason": reason
-                                }
+                            for item in records_list:
+                                total_records += 1
+                                
+                                # Извлекаем список доменов из записи
+                                raw_domains = item.get("domains", [])
+                                if not raw_domains:
+                                    continue
+                                
+                                # Извлекаем причину (орган, вынесший решение)
+                                authority = item.get("authority", {})
+                                reason = authority.get("name", "Внесён в реестр запрещённых сайтов")
+                                
+                                for raw_domain in raw_domains:
+                                    if not raw_domain:
+                                        continue
+                                    
+                                    # Очистка домена: убираем wildcard (*.), пробелы, приводим к нижнему регистру
+                                    domain = str(raw_domain).strip().lower()
+                                    if domain.startswith("*."):
+                                        domain = domain[2:] # Убираем *.
+                                    
+                                    # Дополнительная защита от URL вместо доменов
+                                    if domain.startswith("http://") or domain.startswith("https://"):
+                                        domain = domain.replace("http://", "").replace("https://", "").split("/")[0]
+                                        
+                                    if not domain:
+                                        continue
+                                    
+                                    # Сохраняем или объединяем причины, если домен встречается несколько раз
+                                    if domain in domains_data:
+                                        existing_reason = domains_data[domain]["reason"]
+                                        if reason not in existing_reason:
+                                            domains_data[domain]["reason"] = f"{existing_reason}; {reason}"
+                                    else:
+                                        domains_data[domain] = {
+                                            "type": "registry",
+                                            "reason": reason
+                                        }
+                        
+                        print(f"✅ Обработано записей: {total_records}. Уникальных доменов: {len(domains_data)}")
                     else:
-                        print(f"⚠️ API вернул не список, а тип: {type(data)}")
+                        print(f"⚠️ API вернул неожиданный тип: {type(data)}")
                 else:
                     print(f"⚠️ Ошибка HTTP {resp.status} при загрузке снапшота")
     except Exception as e:
@@ -79,9 +85,8 @@ async def main():
     print(f"💾 Сохранение {len(domains_data)} уникальных записей в SQLite...")
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    # Добавляем индекс для ускорения поиска
     cursor.execute("CREATE TABLE domains (domain TEXT PRIMARY KEY, block_type TEXT, reason TEXT)")
-    cursor.execute("CREATE INDEX idx_domain ON domains(domain)")
+    cursor.execute("CREATE INDEX idx_domain ON domains(domain)") # Индекс для мгновенного поиска
     
     data_to_insert = [(d, info["type"], info["reason"]) for d, info in domains_data.items()]
     cursor.executemany("INSERT INTO domains VALUES (?, ?, ?)", data_to_insert)
